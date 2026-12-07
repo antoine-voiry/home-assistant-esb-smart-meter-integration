@@ -13,6 +13,7 @@ from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
 
+from custom_components.esb_smart_meter import sensor as sensor_module
 from custom_components.esb_smart_meter.api_client import InvalidAuthException
 from custom_components.esb_smart_meter.const import (
     CONF_KEEP_ALIVE,
@@ -78,7 +79,7 @@ async def test_setup_names_entities_and_unloads(recorder_mock, hass, enable_cust
 
     registry = er.async_get(hass)
     entities = {e.unique_id: e for e in er.async_entries_for_config_entry(registry, entry.entry_id)}
-    assert len(entities) == 31
+    assert len(entities) == 32
 
     today = entities[f"{MPRN}_today"]
     # New installs get the same documented entity ids existing installs already have
@@ -94,6 +95,9 @@ async def test_setup_names_entities_and_unloads(recorder_mock, hass, enable_cust
     session_sensor = entities[f"{MPRN}_session_confirmed"]
     assert session_sensor.entity_id == "sensor.esb_smart_meter_session_confirmed"
     assert session_sensor.entity_category is EntityCategory.DIAGNOSTIC
+    band = hass.states.get(entities[f"{MPRN}_tariff_band"].entity_id)
+    assert band.entity_id == "sensor.esb_electricity_tariff_band"
+    assert (band.state, band.attributes["rate"]) == ("unknown", None)  # no tariff period yet
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert entry.state is ConfigEntryState.NOT_LOADED
@@ -227,6 +231,48 @@ async def test_backfill_cost_and_recost_after_tariff_change(recorder_mock, hass,
         assert cost[-1] == pytest.approx(240 * 0.5)  # all history re-costed
         assert await _sums(hass, USAGE_ID) == usage  # kWh untouched
         fetch.assert_awaited_once()  # no re-download on a tariff change
+
+
+@pytest.mark.asyncio
+async def test_tariff_change_during_a_recost_is_recosted(recorder_mock, hass, enable_custom_integrations, session):
+    """A period changed while a re-cost is writing must not be recorded as already costed.
+
+    Adding periods one after another in the UI does this: the second change lands while the
+    first re-cost awaits the recorder.
+    """
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MPRN,
+        data={CONF_USERNAME: "u@example.com", CONF_PASSWORD: "pw", CONF_MPRN: MPRN},
+        subentries_data=[ConfigSubentryData(data=TARIFF, subentry_type="tariff", title="t", unique_id="2020-01-01")],
+    )
+    entry.add_to_hass(hass)
+
+    with patch("custom_components.esb_smart_meter.ESBDataApi.fetch", AsyncMock(return_value=_ten_days_of_usage())):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert (await _sums(hass, COST_ID))[-1] == pytest.approx(240 * 0.30)
+
+        subentry = next(iter(entry.subentries.values()))
+        real_import = sensor_module.async_import_hourly_statistics
+        second_change = {"pending": True}
+
+        async def import_then_change(hass_, statistic_id, *args, **kwargs):
+            if statistic_id == COST_ID and second_change.pop("pending", False):
+                hass.config_entries.async_update_subentry(
+                    entry, subentry, data={**TARIFF, "day_rate": 0.7, "night_rate": 0.7, "peak_rate": 0.7}
+                )
+            return await real_import(hass_, statistic_id, *args, **kwargs)
+
+        with patch.object(sensor_module, "async_import_hourly_statistics", import_then_change):
+            hass.config_entries.async_update_subentry(
+                entry, subentry, data={**TARIFF, "day_rate": 0.5, "night_rate": 0.5, "peak_rate": 0.5}
+            )
+            await hass.async_block_till_done(wait_background_tasks=True)
+        assert not second_change  # the second change did land mid-import
+
+        cost = await _sums(hass, COST_ID)
+        assert cost[-1] == pytest.approx(240 * 0.7)  # all history at the latest rates, not only recent days
 
 
 @pytest.mark.asyncio
@@ -512,6 +558,38 @@ async def test_band_breakdown_is_recosted_after_tariff_change(recorder_mock, has
         assert sum(bands) == pytest.approx((await _sums(hass, USAGE_ID))[-1])
         fetch.assert_awaited_once()  # no re-download
 
+
+@pytest.mark.asyncio
+async def test_tariff_band_follows_the_clock_and_tariff_edits(
+    recorder_mock, hass, enable_custom_integrations, session, freezer
+):
+    freezer.move_to("2026-10-21 15:30:00+00:00")  # 16:30 IST
+    tariff = {**TARIFF, "night_rate": 0.20, "peak_rate": 0.40}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MPRN,
+        data={CONF_USERNAME: "u@example.com", CONF_PASSWORD: "pw", CONF_MPRN: MPRN},
+        subentries_data=[ConfigSubentryData(data=tariff, subentry_type="tariff", title="t", unique_id="2020-01-01")],
+    )
+    entry.add_to_hass(hass)
+    await _setup(hass, entry, AsyncMock(return_value=_esb_data()))
+
+    band = hass.states.get("sensor.esb_electricity_tariff_band")
+    assert (band.state, band.attributes["rate"]) == ("day", 0.30)
+    assert band.attributes["options"] == ["day", "night", "peak", "boost"]
+
+    freezer.move_to("2026-10-21 16:00:00+00:00")  # 17:00 IST
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.esb_electricity_tariff_band").state == "peak"
+
+    subentry = next(iter(entry.subentries.values()))
+    hass.config_entries.async_update_subentry(entry, subentry, data={**tariff, "boost_rate": 0.10, "boost_start": 16, "boost_end": 18})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    band = hass.states.get("sensor.esb_electricity_tariff_band")
+    assert (band.state, band.attributes["rate"]) == ("boost", 0.10)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.asyncio
